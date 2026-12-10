@@ -32,16 +32,39 @@ ul.docs{list-style:none;padding:0}
 ul.docs li{margin:0 0 1rem;padding:1rem;border:1px solid var(--line);border-radius:8px}
 ul.docs a{font-weight:600}
 ul.docs p{margin:.3rem 0 0;color:var(--muted);font-size:.95rem}
+figure.diagram{margin:1.5rem 0;padding:1rem;background:var(--soft);border:1px solid var(--line);border-radius:8px;overflow-x:auto}
+figure.diagram svg{display:block;width:100%;height:auto;min-width:34rem}
+:root{--diag-line:#555;--diag-ok:#1a7f4b;--diag-no:#c0392b;--diag-fill:#fff}
+@media (prefers-color-scheme:dark){:root{--diag-line:#9a9aa0;--diag-ok:#4fd089;--diag-no:#ff7a6a;--diag-fill:#1e1e22}}
+svg.seq{font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+svg.seq .lh rect{fill:var(--diag-fill);stroke:var(--diag-line)}
+svg.seq .lh text{text-anchor:middle;fill:var(--fg);font-weight:600}
+svg.seq .lh line{stroke:var(--diag-line);stroke-dasharray:4 4}
+svg.seq .msg line{stroke:var(--diag-line)}
+svg.seq .msg text{text-anchor:middle;fill:var(--fg)}
+svg.seq .msg text.em{fill:var(--muted);font-style:italic}
+svg.seq .muted{fill:var(--muted);text-anchor:middle}
+svg.seq .box{fill:none;stroke-width:1.5}
+svg.seq .box.ok{stroke:var(--diag-ok)}
+svg.seq .box.no{stroke:var(--diag-no)}
+svg.seq .lbl{font-weight:600}
+svg.seq .lbl.ok{fill:var(--diag-ok)}
+svg.seq .lbl.no{fill:var(--diag-no)}
+svg.seq .verdict{text-anchor:middle;font-weight:600}
+svg.seq .verdict.ok{fill:var(--diag-ok)}
+svg.seq .verdict.no{fill:var(--diag-no)}
+svg.seq .cap{text-anchor:middle;fill:var(--muted);font-size:12px}
 </style>
 </head>
 <body>
 <main>
 <h1>Open5GS SUCI-replay notes</h1>
-<p class="meta">Three companion documents, in reading order.</p>
+<p class="meta">Four companion documents. The first three are the mitigation work, in reading order; the last explains the attack they defend against.</p>
 <ul class="docs">
 <li><a href="suci-replay-mitigation.html">SUCI-replay mitigation — design, bug fixes, and known DoS limitation</a><p>Dec 9, 2026 · The baseline patch, the four defects fixed, the radio-free test, and the flooding/DoS analysis.</p></li>
 <li><a href="flooding-robustness-l0-l1.html">Flooding-robustness layers (L0, L1) on top of the SUCI-replay mitigation</a><p>Dec 9, 2026 · L0 reaps abandoned UE contexts; L1 records a SUCI only once an AV is released. Tested 12/12.</p></li>
 <li><a href="exact-tier-design.html">Design: eliminating false positives with an exact tier</a><p>Dec 9, 2026 · Proposal, not implemented: a deletable pre-filter kept in sync with an exact ring, and the per-SUPI alternative.</p></li>
+<li><a href="suci-catcher-attack.html">How the SUCI-Catcher attack works</a><p>Dec 10, 2026 · Background: how the SUCI-Catcher probe works, focused on the variant Braunschmied replicated in his 2025 thesis, with a diagram.</p></li>
 </ul>
 </main>
 </body>

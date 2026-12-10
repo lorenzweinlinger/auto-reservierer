@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>How the SUCI-Catcher attack works</title>
+<style>
+:root{--fg:#1d1d1f;--muted:#6e6e73;--bg:#fff;--soft:#f5f5f7;--line:#d9d9de;--accent:#0b63ce}
+@media (prefers-color-scheme:dark){:root{--fg:#e8e8ed;--muted:#9a9aa0;--bg:#161618;--soft:#222226;--line:#3a3a40;--accent:#6aa8ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+main{max-width:52rem;margin:0 auto;padding:2rem 1.25rem 4rem}
+nav{font-size:.9rem;margin-bottom:1.5rem;display:flex;gap:1rem;flex-wrap:wrap}
+nav.bottom{margin:3rem 0 0;padding-top:1rem;border-top:1px solid var(--line);justify-content:space-between}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 .25rem}
+h2{font-size:1.35rem;margin:2.2rem 0 .6rem;padding-bottom:.25rem;border-bottom:1px solid var(--line)}
+h3{font-size:1.1rem;margin:1.6rem 0 .5rem}
+.meta{color:var(--muted);font-size:.9rem;margin:0 0 1.5rem}
+blockquote{margin:1rem 0;padding:.75rem 1rem;background:var(--soft);border-left:3px solid var(--accent);border-radius:4px}
+blockquote p{margin:.25rem 0}
+code{font:.88em/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--soft);padding:.1em .3em;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--soft);padding:.8rem 1rem;border-radius:6px;overflow-x:auto}
+pre code{background:none;padding:0;overflow-wrap:normal}
+.table{overflow-x:auto;margin:1rem 0}
+table{border-collapse:collapse;font-size:.92rem;min-width:60%}
+th,td{border:1px solid var(--line);padding:.4rem .6rem;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+li{margin:.2rem 0}
+ul.docs{list-style:none;padding:0}
+ul.docs li{margin:0 0 1rem;padding:1rem;border:1px solid var(--line);border-radius:8px}
+ul.docs a{font-weight:600}
+ul.docs p{margin:.3rem 0 0;color:var(--muted);font-size:.95rem}
+figure.diagram{margin:1.5rem 0;padding:1rem;background:var(--soft);border:1px solid var(--line);border-radius:8px;overflow-x:auto}
+figure.diagram svg{display:block;width:100%;height:auto;min-width:34rem}
+:root{--diag-line:#555;--diag-ok:#1a7f4b;--diag-no:#c0392b;--diag-fill:#fff}
+@media (prefers-color-scheme:dark){:root{--diag-line:#9a9aa0;--diag-ok:#4fd089;--diag-no:#ff7a6a;--diag-fill:#1e1e22}}
+svg.seq{font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+svg.seq .lh rect{fill:var(--diag-fill);stroke:var(--diag-line)}
+svg.seq .lh text{text-anchor:middle;fill:var(--fg);font-weight:600}
+svg.seq .lh line{stroke:var(--diag-line);stroke-dasharray:4 4}
+svg.seq .msg line{stroke:var(--diag-line)}
+svg.seq .msg text{text-anchor:middle;fill:var(--fg)}
+svg.seq .msg text.em{fill:var(--muted);font-style:italic}
+svg.seq .muted{fill:var(--muted);text-anchor:middle}
+svg.seq .box{fill:none;stroke-width:1.5}
+svg.seq .box.ok{stroke:var(--diag-ok)}
+svg.seq .box.no{stroke:var(--diag-no)}
+svg.seq .lbl{font-weight:600}
+svg.seq .lbl.ok{fill:var(--diag-ok)}
+svg.seq .lbl.no{fill:var(--diag-no)}
+svg.seq .verdict{text-anchor:middle;font-weight:600}
+svg.seq .verdict.ok{fill:var(--diag-ok)}
+svg.seq .verdict.no{fill:var(--diag-no)}
+svg.seq .cap{text-anchor:middle;fill:var(--muted);font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<nav><a href="./">← All Open5GS notes</a></nav>
+<h1>How the SUCI-Catcher attack works</h1>
+<p class="meta">Dec 10, 2026</p>
+<blockquote>
+<p><strong>About this page.</strong> A plain-language walkthrough of the SUCI-Catcher attack and, in particular, the variant that Maximilian Braunschmied replicated in his 2025 TU Wien thesis <em>Countering SUCI-Catcher</em>. It is background for the three mitigation notes on this site. Everything here is from two published sources: Chlosta, Rupprecht, Pöpper and Holz, <em>5G SUCI-Catchers: Still catching them all?</em> (WiSec '21), and Braunschmied's thesis. Nothing here is novel, and the figures are redrawn from those two documents.</p>
+</blockquote>
+<h2>The privacy promise 5G tried to make</h2>
+<p>In 2G, 3G and 4G, a device could be made to send its permanent identifier, the IMSI, in the clear. An IMSI-Catcher (a fake base station) abuses that: it copies a real network's identifiers, waits for nearby phones to attach, and asks each one for its IMSI. That answers two questions an operator should be the only one able to answer — <em>who is nearby?</em> and <em>is this specific person here?</em></p>
+<p>5G standalone set out to close this. The permanent identifier (now the SUPI) is never sent in the clear. Instead the phone encrypts it with the home network's public key, using ECIES, to produce the SUCI. Crucially, the phone generates a <strong>fresh</strong> SUCI for every registration, with a new ephemeral key each time, so two SUCIs from the same subscriber look unrelated. An eavesdropper cannot read the SUPI and cannot link one SUCI to the next.</p>
+<p>That defeats <em>catching</em> the identity. It does not defeat <em>probing</em> for a known one — and that gap is the SUCI-Catcher attack.</p>
+<h2>The idea: let the victim's own phone answer</h2>
+<p>The attack doesn't break the SUCI encryption. It exploits a linkability weakness in the 5G Authentication and Key Agreement (AKA) procedure, known from formal analysis of 5G-AKA (Basin et al.; Arapinis et al.; Borgaonkar et al.).</p>
+<p>The key observation: the initial Registration Request is <strong>unauthenticated</strong>, so an attacker acting as a man-in-the-middle can put <em>any</em> SUCI into it. The network looks that identity up and replies with an Authentication Request (a challenge) that <strong>only the matching subscriber's USIM can answer correctly</strong>. So the attacker makes the network build a challenge for the person they are hunting, forwards it to an unknown phone, and watches how that phone reacts. The reaction reveals whether the unknown phone belongs to the searched-for subscriber — without ever decrypting anything.</p>
+<p>The attack runs in two phases.</p>
+<h3>Phase 1 — Discovery: get one SUCI for the target</h3>
+<p>The attacker needs any SUCI that belongs to the victim. The thesis, following Chlosta et al., describes two ways — these are the thesis's <strong>Variant 1</strong> and <strong>Variant 2</strong>:</p>
+<ol>
+<li><strong>Variant 1 — sniff it.</strong> Passively capture a SUCI off the air (or actively request one), then tie it to a person by other means, such as observing who was in a location when it appeared. In the thesis this is done by a <code>Sniffer.py</code> script that watches the registration on the NGAP layer.</li>
+<li><strong>Variant 2 — derive it from the IMSI.</strong> If the attacker already knows the victim's IMSI, they can encrypt it to a SUCI themselves, because the network's public key is readable from any of the operator's USIMs. In the thesis an <code>Encoder.py</code> script does this. (Deriving the SUCI this way is also why detection that only looks for <em>reappearing</em> SUCIs can be sidestepped — each derived SUCI is new.)</li>
+</ol>
+<h3>Phase 2 — The probe: ask &quot;are you this person?&quot;</h3>
+<p>Now, whenever an unknown phone connects to the attacker's fake cell, the attacker runs a <strong>SUCI-Probe</strong>:</p>
+<ul>
+<li>The attacker inserts the <strong>searched-for</strong> SUCI into a Registration Request and sends it to the real network.</li>
+<li>The network returns an Authentication Request for that identity, which the attacker relays to the unknown phone.</li>
+<li>The phone's answer tells the attacker which case it is:
+<ul>
+<li><strong>It is the target.</strong> The USIM accepts the challenge: it replies with an Authentication Response, or an Authentication Failure with cause <strong>Synch Failure</strong> (a sequence-number resync — which still means the challenge was <em>valid</em> for this USIM).</li>
+<li><strong>It is someone else.</strong> The USIM rejects the challenge with an Authentication Failure with cause <strong>MAC Failure</strong>.</li>
+</ul>
+</li>
+</ul>
+<p>So <em>Synch Failure or success</em> means &quot;yes, this is them&quot;; <em>MAC Failure</em> means &quot;no.&quot; The crucial point for mitigation: this works off the <strong>message type</strong> (accept vs. reject), not the specific failure cause — so simply hiding the failure cause does not stop it.</p>
+<h2>The repetition trick that makes it scale</h2>
+<p>A plain probe has a sharp limit: the thesis and the original paper both note that after <strong>two consecutive authentication failures</strong> the phone gives up on the registration — so a naive attacker can test only two identities before the target phone drops off.</p>
+<p>The fix that turns this from a two-shot trick into a scalable attack is a <strong>Reset &amp; Sync</strong> stage prepended to each probe. Before the real probe, the attacker runs one <em>successful</em> AKA between the phone and the real network (handling any Synch Failure to resync the sequence number). That resets the failure counter, so no two failures ever land back-to-back. Now the attacker can probe one identity after another against the same phone, without making it re-attach over the radio each time.</p>
+<p>With that in place, the attacker who is hunting for <em>N</em> people pre-loads <em>N</em> SUCIs and tests each connecting phone against the whole list.</p>
+<h2>The attack phase, step by step</h2>
+<p>The diagram below redraws the thesis's Fig. 3.7 — one SUCI-Probe, showing both outcomes.</p>
+<figure class="diagram"><svg viewBox="0 0 720 560" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sequence diagram of one SUCI-Probe: the attacker inserts the searched-for SUCI, relays the network's Authentication Request to an unknown phone, and reads the phone's response. A valid response (success or Synch Failure) means it is the target; a MAC Failure means it is someone else." class="seq">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="var(--diag-line)"/>
+    </marker>
+  </defs>
+  <!-- lifelines -->
+  <g class="lh">
+    <rect x="40" y="20" width="150" height="34" rx="6"/>
+    <text x="115" y="42">Unknown phone (UE)</text>
+    <line x1="115" y1="54" x2="115" y2="540"/>
+    <rect x="285" y="20" width="150" height="34" rx="6"/>
+    <text x="360" y="42">SUCI-Catcher (MitM)</text>
+    <line x1="360" y1="54" x2="360" y2="540"/>
+    <rect x="530" y="20" width="150" height="34" rx="6"/>
+    <text x="605" y="42">Real network</text>
+    <line x1="605" y1="54" x2="605" y2="540"/>
+  </g>
+  <!-- messages -->
+  <g class="msg">
+    <line x1="360" y1="90" x2="605" y2="90" marker-end="url(#ah)"/>
+    <text x="482" y="82">Registration Request</text>
+    <text x="482" y="104" class="em">[searched-for SUCI]</text>
+
+    <line x1="605" y1="140" x2="360" y2="140" marker-end="url(#ah)"/>
+    <text x="482" y="132">Authentication Request</text>
+
+    <line x1="360" y1="178" x2="115" y2="178" marker-end="url(#ah)"/>
+    <text x="237" y="170">Authentication Request</text>
+  </g>
+  <!-- outcome A -->
+  <g>
+    <rect class="box ok" x="70" y="210" width="565" height="120" rx="8"/>
+    <text class="lbl ok" x="88" y="232">UE is the searched-for user</text>
+    <g class="msg">
+      <line x1="115" y1="268" x2="360" y2="268" marker-end="url(#ah)"/>
+      <text x="237" y="260">Authentication Response</text>
+      <text x="237" y="300" class="muted">— or —</text>
+      <line x1="115" y1="318" x2="360" y2="318" marker-end="url(#ah)"/>
+      <text x="237" y="332">Auth. Failure [Synch Failure]</text>
+    </g>
+    <text class="verdict ok" x="605" y="290">= it's them</text>
+  </g>
+  <!-- outcome B -->
+  <g>
+    <rect class="box no" x="70" y="360" width="565" height="86" rx="8"/>
+    <text class="lbl no" x="88" y="382">UE is another user</text>
+    <g class="msg">
+      <line x1="115" y1="418" x2="360" y2="418" marker-end="url(#ah)"/>
+      <text x="237" y="410">Auth. Failure [MAC Failure]</text>
+    </g>
+    <text class="verdict no" x="605" y="420">= not them</text>
+  </g>
+  <text class="cap" x="360" y="492">The network builds a challenge only the target's USIM can answer;</text>
+  <text class="cap" x="360" y="510">the attacker reads which case it is from the phone's reply type.</text>
+  <text class="cap muted" x="360" y="532">Redrawn from Braunschmied (2025), Fig. 3.7, after Chlosta et al. (2021).</text>
+</svg>
+</figure>
+<h2>What the lab experiments showed</h2>
+<p>Chlosta et al. ran the first over-the-air SUCI-Catcher in a 5G standalone lab (Free5GC core, Amarisoft gNodeB, against a OnePlus 8 and a Quectel board). Braunschmied replicated it on an open-source stack — srsRAN radios and an Open5GS core, against a OnePlus Nord N10 5G and an iPhone 13 mini, with the man-in-the-middle placed on the NGAP interface between two gNodeBs and the core.</p>
+<p>Three things have to cooperate for the attack to scale, and each is a practical limit:</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Bottleneck</th>
+<th>What it is</th>
+<th>Measured</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The phone (UE)</td>
+<td>Drops the connection after ~15 s of silence or two consecutive failures — hence the reset stage</td>
+<td>Answers ~8.3 challenges/s</td>
+</tr>
+<tr>
+<td>The USIM</td>
+<td>Speed it answers authentication challenges</td>
+<td>0.9–18.1 valid/s across commercial SIMs</td>
+</tr>
+<tr>
+<td>The network</td>
+<td>Fresh challenges needed per probe; real networks throttle</td>
+<td>Drops to ~0.5/s after a few seconds (lab: 282/s)</td>
+</tr>
+</tbody>
+</table></div>
+<p>In an unthrottled lab the attack verified <strong>500 identities in 60 seconds</strong>. Against commercial networks that rate-limit authentication, the same 500-person search stretches to <strong>16 minutes</strong>. The conclusion both documents reach: the SUCI-Catcher scales <em>worse</em> than a classic IMSI-Catcher and is noisy at large scale, but it is well-suited to <strong>targeted</strong> checks — &quot;is this one person here?&quot; — e.g. confirming whether someone is at home.</p>
+<h2>Why this matters for the mitigation notes</h2>
+<p>The attack's whole leverage is that a captured SUCI stays useful: the SUPI behind it is permanent, so a replayed SUCI keeps answering for the same subscriber. The mitigation work on this site targets exactly the replay step of <strong>Variant 1</strong> — the network remembers SUCIs it has already seen and refuses a stale one — along with the flooding and false-positive problems that bounding such a memory creates.</p>
+<p>The companion notes:</p>
+<ul>
+<li><a href="suci-replay-mitigation.html">SUCI-replay mitigation — design, bug fixes, and known DoS limitation</a></li>
+<li><a href="flooding-robustness-l0-l1.html">Flooding-robustness layers (L0, L1)</a></li>
+<li><a href="exact-tier-design.html">Design: eliminating false positives with an exact tier</a></li>
+</ul>
+<nav class="bottom"><a href="exact-tier-design.html">← Previous</a><a href="./">All notes</a><span></span></nav>
+</main>
+</body>
+</html>
