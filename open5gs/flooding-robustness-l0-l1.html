@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Flooding-robustness layers (L0, L1) on top of the SUCI-replay mitigation</title>
+<style>
+:root{--fg:#1d1d1f;--muted:#6e6e73;--bg:#fff;--soft:#f5f5f7;--line:#d9d9de;--accent:#0b63ce}
+@media (prefers-color-scheme:dark){:root{--fg:#e8e8ed;--muted:#9a9aa0;--bg:#161618;--soft:#222226;--line:#3a3a40;--accent:#6aa8ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+main{max-width:52rem;margin:0 auto;padding:2rem 1.25rem 4rem}
+nav{font-size:.9rem;margin-bottom:1.5rem;display:flex;gap:1rem;flex-wrap:wrap}
+nav.bottom{margin:3rem 0 0;padding-top:1rem;border-top:1px solid var(--line);justify-content:space-between}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 .25rem}
+h2{font-size:1.35rem;margin:2.2rem 0 .6rem;padding-bottom:.25rem;border-bottom:1px solid var(--line)}
+h3{font-size:1.1rem;margin:1.6rem 0 .5rem}
+.meta{color:var(--muted);font-size:.9rem;margin:0 0 1.5rem}
+blockquote{margin:1rem 0;padding:.75rem 1rem;background:var(--soft);border-left:3px solid var(--accent);border-radius:4px}
+blockquote p{margin:.25rem 0}
+code{font:.88em/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--soft);padding:.1em .3em;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--soft);padding:.8rem 1rem;border-radius:6px;overflow-x:auto}
+pre code{background:none;padding:0;overflow-wrap:normal}
+.table{overflow-x:auto;margin:1rem 0}
+table{border-collapse:collapse;font-size:.92rem;min-width:60%}
+th,td{border:1px solid var(--line);padding:.4rem .6rem;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+li{margin:.2rem 0}
+ul.docs{list-style:none;padding:0}
+ul.docs li{margin:0 0 1rem;padding:1rem;border:1px solid var(--line);border-radius:8px}
+ul.docs a{font-weight:600}
+ul.docs p{margin:.3rem 0 0;color:var(--muted);font-size:.95rem}
+</style>
+</head>
+<body>
+<main>
+<nav><a href="./">← All Open5GS notes</a></nav>
+<h1>Flooding-robustness layers (L0, L1) on top of the SUCI-replay mitigation</h1>
+<p class="meta">Dec 9, 2026</p>
+<blockquote>
+<p><strong>Primer.</strong> What is implemented. L0's reaper for UE contexts of authentications that never complete, including the <code>ogs_timer_mgr_expire()</code> constraint that shaped its design; L1's &quot;record on AV release&quot; invariant and why that is §5.6.4 keyed differently; the canonical filter key and the one-digit routing-indicator evasion it closes; the delete-in-callback landmine inherited from the baseline and left alone deliberately; and the 12/12 test run with the numbers from it. Both layers are off by default behind a build arg, so the baseline stays reproducible. Source: <a href="flooding-robustness-l0-l1.html"><code>base/bloom-robustness-NOTES.md</code></a> on branch <code>feat/bloom-robustness-l0-l1</code>.</p>
+</blockquote>
+<h2>What the patch changes, and how to build both</h2>
+<p><code>bloom-robustness-L0-L1.patch</code> applies on top of <code>suci-replay-mitigation.patch</code> and changes <em>when</em> the mitigation remembers a SUCI, and <em>how long</em> the UDM keeps the context a SUCI created. It does not change the Bloom filter itself, its sizing, or the reject-on-hit semantics — those are the thesis's design and stay as submitted.</p>
+<p><strong>Off by default.</strong> <code>base/Dockerfile</code> applies it only under a build arg, so the thesis baseline stays byte-identical and the two can be compared:</p>
+<pre><code>docker build -t docker_open5gs base                                   # baseline
+docker build --build-arg ROBUSTNESS_LAYERS=1 -t docker_open5gs:l0l1 base
+docker compose -f sa-deploy.yaml -f sa-deploy.l0l1.yaml up -d         # L0+L1 UDM
+</code></pre>
+<p><code>sa-deploy.l0l1.yaml</code> points only the UDM at the second image; every other NF stays on the baseline one, since nothing outside the UDM is touched.</p>
+<p>Why these two first, and what L2–L4 would be, is in <a href="suci-replay-mitigation.html"><code>suci-replay-mitigation-NOTES.md</code></a>. The next layer after these — an exact tier that removes false positives inside a declared horizon, i.e. the structure the thesis author added in <code>11dfaa4e6</code> and removed again — is designed in <a href="exact-tier-design.html"><code>exact-tier-DESIGN.md</code></a>, not implemented. The short version: without L0 the stock <code>udm_ue</code> pool gives out before the filter is under any real load, so flooding experiments measure the pool rather than the filter; and without L1 the filter's load is set by request volume, so every false-positive measurement is a measurement of the attacker rather than of the filter.</p>
+<h2>L0 — reclaim contexts of authentications that never complete</h2>
+<p>The leak is stock Open5GS, not the mitigation: <code>udm_ue_add()</code> creates a <code>udm_ue_t</code> on the first SBI request naming a SUCI (<code>udm-sm.c:181</code>) and only successful deregistration or a state-machine exception removes it (<code>udm-sm.c:236/478</code>). A UEAU GET for an unknown subscriber takes neither path, so each distinct junk SUCI permanently consumes one of <code>max.ue</code> pool entries; after ~1024 of them (~3 s over SBI) every registration fails in <code>udm_ue_add</code> with &quot;No memory pool&quot; until the process is restarted.</p>
+<p>Added: <code>udm_ue_t</code> gets a monotonic <code>created</code> stamp and an <code>authenticated</code> flag, set when the AUSF confirms a successful authentication in <code>udm_nudm_ueau_handle_result_confirmation_inform()</code>. One periodic reaper (<code>udm_timer_ue_reap()</code>, every <code>UDM_UE_REAP_INTERVAL</code> = 15 s) removes contexts older than <code>UDM_UE_GUARD_DURATION</code> (45 s) that are still unauthenticated.</p>
+<p>Three design points worth keeping:</p>
+<ul>
+<li><strong>One timer for the UDM, not one per context.</strong> A guard timer per context would hand an attacker exactly the per-request allocation §5.5.3 of the thesis already warns about.</li>
+<li><strong>Nothing is freed from inside its own timer callback.</strong> <code>ogs_timer_mgr_expire()</code> (<code>lib/core/ogs-timer.c</code>) collects the expired timers into a list, then walks that list <em>through link fields inside the timer objects</em>, and says so explicitly: &quot;You should not perform a delete on a timer using ogs_timer_delete() in a callback function&quot;. The reaper only restarts itself, which touches the rbtree and not that list.</li>
+<li><strong>Removing a context with an outstanding UDR request is safe.</strong> The response path looks the context up by pool id and logs &quot;UE Context has already been removed&quot; when it is gone (<code>udm-sm.c:466-470</code>), and <code>udm_ue_remove()</code> releases pending transactions via <code>ogs_sbi_object_free()</code>.</li>
+</ul>
+<p>What L0 does <em>not</em> do: it is not a rate limit. A <em>sustained</em> flood at full rate still holds more contexts than the pool has, so registrations still fail while it lasts. What changes is that the condition clears by itself within <code>GUARD + REAP_INTERVAL</code> of the flood stopping, with no restart, instead of persisting forever. Bounding the damage <em>during</em> a flood needs per-SUPI rate limiting (L2), which is not in this patch.</p>
+<p>The guard duration is the one tuning decision: it must exceed the worst case for a real UE to answer the NAS Authentication Request — T3560 (6 s) retransmitted up to 5 times per TS 24.501 — or slow but legitimate registrations get reaped mid-flow. 45 s has headroom over that 30 s worst case. Lowering it shrinks the window a flood can hold contexts for; this is the knob to vary if you want to measure that trade-off.</p>
+<h2>L1 — record a SUCI when an AV is released, not when it arrives</h2>
+<p>In the submitted design the bookkeeping (active set → 60 s T3519 timer → permanent Bloom-filter entry) ran at the top of <code>udm_nudm_ueau_handle_get()</code>, before the SUPI had been looked up in the UDR. Any SUCI-shaped string therefore reached the filter, so the filter's load — and with it its false-positive rate, and so §5.5.5's &quot;UE blacklisting&quot; outcome — was set by whoever sent the most requests.</p>
+<p>Added: <code>udm_record_released_suci()</code> holds that logic unchanged, and is called from <code>udm_nudr_dr_handle_subscription_authentication()</code> on the path that actually answers with an authentication vector. The Bloom-filter <strong>check</strong> stays where it was, at the top of the arrival path: a hit has to prevent an AV from being released at all.</p>
+<ul>
+<li><strong>This is §5.6.4 made precise.</strong> The thesis proposes starting the timer &quot;after successful authentication&quot;. Keyed that way, a registration interrupted after the AV went out would never be recorded even though the network already answered it once — a gap an attacker can force by jamming the victim mid-flow. The invariant that closes it is &quot;an AV was released for this SUCI&quot;, since the AV is what a SUCI-Catcher replay is after.</li>
+<li><strong>SUPI-keyed requests are skipped.</strong> The AUSF addresses re-authentication by SUPI, and a <code>udm_ue_t</code> created for such a request carries the SUPI in <code>-&gt;suci</code>; recording that would blacklist the subscriber's plain identity 60 s later. Present in the baseline too, just unreachable there for a different reason.</li>
+<li><strong>Recording failures do not fail the request.</strong> An allocation failure costs the detection of one future replay; failing the registration instead would turn it into a denied subscriber.</li>
+</ul>
+<p>Residual, and the reason L2 exists: an attacker who has the home-network public key can mint unlimited distinct Profile A/B SUCIs that de-conceal to a known IMSI, and each of those <em>does</em> release an AV and <em>does</em> get recorded. That key is readable from any of the operator's USIMs without the ADM PIN — <code>sim/read-suci-config.script</code> reads exactly that file. L1 raises the bar from &quot;any packet&quot; to &quot;home-network public key plus a valid IMSI&quot;; it does not close it. Per-SUPI rate limiting and per-SUPI scoping (L2) are what bound it.</p>
+<h3>The filter key, and the one-digit evasion it closes</h3>
+<p>Found while working out what L1 does and does not bound, and worth separating from the flooding question entirely: <strong>the submitted design can be evaded with a one-digit change, with the filter working perfectly.</strong></p>
+<p><code>ogs_supi_from_suci()</code> (<code>lib/sbi/conv.c</code>) derives the SUPI from <code>array[2]</code> (MCC), <code>array[3]</code> (MNC) and <code>array[7]</code> (the scheme output). <code>array[4]</code>, the routing indicator, is <strong>never read in either branch</strong> — it only has to be present. The protection scheme and home-network key id go through <code>atoi()</code>, so leading zeros in those are free as well. The mitigation, meanwhile, keys the active set and the filter on the SUCI string as received.</p>
+<p>So a captured SUCI replayed with a different routing indicator is a different string — a Bloom-filter miss — that de-conceals to the same subscriber and is answered with a fresh authentication vector. Demonstrated on the testbed with one variant already expired into the filter:</p>
+<pre><code>RI=0000 -&gt; 403 SUCI Replay Attack Detected
+RI=9999 -&gt; 200 &quot;supi&quot;:&quot;imsi-999700000105461&quot;
+RI=1234 -&gt; 200 &quot;supi&quot;:&quot;imsi-999700000105461&quot;
+</code></pre>
+<p>This is independent of flooding, of the false-positive rate and of L0/L1: it is a gap in what the mechanism is keyed on, not in how well the filter performs. It belongs with the Fig. 5.2 finding in <a href="suci-replay-mitigation.html"><code>suci-replay-mitigation-NOTES.md</code></a> — something the documented design claims to do but does not.</p>
+<p><code>udm_suci_filter_key()</code> therefore builds the key from the two things that carry identity: the de-concealed SUPI, which <code>udm_ue_add()</code> has already derived (<code>context.c:222</code>) by the time any of this runs, and the scheme output, which is the last <code>-</code> separated field of the SUCI. Nothing an attacker can vary without either changing the subscriber or breaking de-concealment is part of the key. Both the check and the record use it, and the T3519 start log now names the SUCI and the key it was stored under.</p>
+<p>Note what this is <em>not</em>: it is not per-SUPI scoping. The key still has one entry per concealed identifier, so a subscriber with many SUCIs still occupies many slots, and the filter is still global. It only removes the attacker's free bytes from the key.</p>
+<p>The same reasoning says a null-scheme SUCI is not worth tracking at all — its MSIN is in the clear, so &quot;replaying&quot; it is just presenting the subscriber's permanent identifier and there is no privacy property left to protect. Not implemented, since the thesis is about Profile A/B and the testbed uses the null scheme for radio-free testing.</p>
+<h2>Known landmine inherited from the baseline, not fixed here</h2>
+<p><code>udm_timer_suci_expire()</code> calls <code>ogs_timer_delete(entry-&gt;timer)</code> on the timer whose callback is running — the thing <code>ogs_timer_mgr_expire()</code> says not to do. It survives today because <code>ogs_pool_free()</code> does not write into the freed object (the free list is a separate array), so the expire loop still reads an intact <code>next</code> pointer, and nothing allocates a timer during a reaping sweep. It would break the moment something in the same sweep allocates a timer and gets the just-freed slot. Left as it is because it is the submitted design's code and the fix needs a deferred-free list; worth knowing before you drive mass simultaneous T3519 expiry, which a legitimate-traffic saturation experiment does by construction.</p>
+<h2>Testing</h2>
+<p><code>tests/test-bloom-robustness.sh</code>, radio-free over SBI, recreates the UDM for an empty filter and then checks:</p>
+<ul>
+<li><strong>A.</strong> SUCIs matching no subscriber start zero T3519 timers, while still reaching the UDR — L1 ignores them rather than dropping them early.</li>
+<li><strong>B.</strong> 1200 distinct junk SUCIs exhaust the pool, the reaper reclaims the contexts, and the UDM serves new registrations again without a restart.</li>
+<li><strong>C.</strong> A provisioned subscriber's SUCI does release an AV, starts exactly one T3519 timer at that point, moves into the filter at expiry, and is rejected with <code>403 SUCI_REPLAY_DETECTED</code> when replayed. Its context is reaped by L0 in between, which must not affect detection: the active set and the filter belong to the mitigation, not to <code>udm_ue</code>.</li>
+<li><strong>C2.</strong> That same SUCI with a different routing indicator is rejected too, i.e. the key ignores the field the parser ignores.</li>
+<li><strong>D.</strong> Another subscriber's SUCI is still served.</li>
+</ul>
+<p>Unlike <code>tests/test-suci-replay.sh</code> this needs a provisioned subscriber — that is the point of L1 — and it discovers the ones already in MongoDB rather than provisioning anything. <code>test-suci-replay.sh</code> is baseline-only for the same reason, and now says so in its header.</p>
+<p>Took ~2m21s and passed 12/12 on 2026-12-09 against <code>docker_open5gs:l0l1</code>, with <code>MAX_NUM_UE=1024</code>. Worth noting from that run:</p>
+<ul>
+<li>The routing-indicator variant that the previous build served with a fresh AV (<code>RI=9999 -&gt; 200</code>) is now rejected <code>403</code>, while another subscriber's SUCI is still served — so the narrower key did not start over-matching. The key reads as <code>imsi-999700000105461|0000105461</code> in the T3519 start log; for Profile A/B the part after the <code>|</code> is the full scheme output instead of a cleartext MSIN.</li>
+<li>The flood of 1200 SUCIs created 1024 contexts, exactly <code>max.ue</code>, and all 1024 were reclaimed — 1022 of them in a <em>single</em> reaper sweep (<code>Reclaimed 1022 UE context(s)</code>), which is the mass-removal case the one-timer design exists to make safe. No assertion, abort or restart: <code>RestartCount</code> stayed 0 and the UDM kept serving afterwards.</li>
+<li>Every error the run logged is accounted for: ~176 <code>No memory pool</code> / <code>Not found [POST]</code> pairs, i.e. the requests beyond <code>max.ue</code> that arrived while the pool was full, plus the deliberate canary.</li>
+<li>The reaper fires on schedule (15 s apart in the log) and reclaims nothing when there is nothing to reclaim.</li>
+<li>Unrelated stock noise to expect during a flood: one <code>[UDR] (SCP-discover) NF has already been added</code> warning per new context. Not caused by these layers.</li>
+</ul>
+<nav class="bottom"><a href="suci-replay-mitigation.html">← Previous</a><a href="./">All notes</a><a href="exact-tier-design.html">Next →</a></nav>
+</main>
+</body>
+</html>

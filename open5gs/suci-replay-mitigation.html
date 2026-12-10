@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>SUCI-replay mitigation — design, bug fixes, and known DoS limitation</title>
+<style>
+:root{--fg:#1d1d1f;--muted:#6e6e73;--bg:#fff;--soft:#f5f5f7;--line:#d9d9de;--accent:#0b63ce}
+@media (prefers-color-scheme:dark){:root{--fg:#e8e8ed;--muted:#9a9aa0;--bg:#161618;--soft:#222226;--line:#3a3a40;--accent:#6aa8ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+main{max-width:52rem;margin:0 auto;padding:2rem 1.25rem 4rem}
+nav{font-size:.9rem;margin-bottom:1.5rem;display:flex;gap:1rem;flex-wrap:wrap}
+nav.bottom{margin:3rem 0 0;padding-top:1rem;border-top:1px solid var(--line);justify-content:space-between}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 .25rem}
+h2{font-size:1.35rem;margin:2.2rem 0 .6rem;padding-bottom:.25rem;border-bottom:1px solid var(--line)}
+h3{font-size:1.1rem;margin:1.6rem 0 .5rem}
+.meta{color:var(--muted);font-size:.9rem;margin:0 0 1.5rem}
+blockquote{margin:1rem 0;padding:.75rem 1rem;background:var(--soft);border-left:3px solid var(--accent);border-radius:4px}
+blockquote p{margin:.25rem 0}
+code{font:.88em/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--soft);padding:.1em .3em;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--soft);padding:.8rem 1rem;border-radius:6px;overflow-x:auto}
+pre code{background:none;padding:0;overflow-wrap:normal}
+.table{overflow-x:auto;margin:1rem 0}
+table{border-collapse:collapse;font-size:.92rem;min-width:60%}
+th,td{border:1px solid var(--line);padding:.4rem .6rem;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+li{margin:.2rem 0}
+ul.docs{list-style:none;padding:0}
+ul.docs li{margin:0 0 1rem;padding:1rem;border:1px solid var(--line);border-radius:8px}
+ul.docs a{font-weight:600}
+ul.docs p{margin:.3rem 0 0;color:var(--muted);font-size:.95rem}
+</style>
+</head>
+<body>
+<main>
+<nav><a href="./">← All Open5GS notes</a></nav>
+<h1>SUCI-replay mitigation — design, bug fixes, and known DoS limitation</h1>
+<p class="meta">Dec 9, 2026</p>
+<blockquote>
+<p><strong>Primer.</strong> The baseline. What the patch is and how it maps to the submitted state of the thesis author's fork (<code>c620bbe8f</code>, minus persistence), the four defects fixed to make it build and run, the radio-free test, and then the flooding/DoS analysis: what is lab configuration rather than architecture, what changes at operator scale, and the saturation that needs no attacker at all. Of the three documents this is the only one that is also on <code>master</code>; the other two cover work on the <code>feat/bloom-robustness-l0-l1</code> branch. Source: <a href="suci-replay-mitigation.html"><code>base/suci-replay-mitigation-NOTES.md</code></a>.</p>
+</blockquote>
+<h2>What this patch is</h2>
+<p>This documents <code>suci-replay-mitigation.patch</code>, applied to a pristine Open5GS <code>v2.7.2</code> checkout in <code>base/Dockerfile</code>. The patch counters the SUCI-Catcher replay attack (Chlosta et al. / the thesis) by having the UDM reject a SUCI that is presented a second time after it has gone stale.</p>
+<p>It follows the design at HEAD of the thesis author's <code>open5gs</code> fork, commit <code>c620bbe8f</code> (2025-04-06) — the state as the thesis was submitted — with two deliberate deviations:</p>
+<ul>
+<li><strong>Bloom-filter persistence is omitted.</strong> Not needed for lab use, and a filter surviving restarts would make each test run depend on earlier ones. Dropping it also sidesteps the container-path problem documented further down (the file would have landed in an ephemeral layer anyway).</li>
+<li><strong>Four defects are fixed</strong>, without which the commit does not build or run. See below.</li>
+</ul>
+<p>An earlier version of this patch was based on <code>11dfaa4e6</code> instead (which has an exact-match set, <code>expired_suci_hash</code>, in front of the Bloom filter). That was replaced on 2026-12-08: <code>expired_suci_hash</code> is not in the thesis and was removed by the thesis author himself before submission, so basing on it diverged from the submitted state. The sections further down that discuss <code>expired_suci_hash</code> are retained as background — they describe the earlier variant and the upstream history, not what this patch now builds.</p>
+<h2>Mechanism</h2>
+<p>State added to <code>udm_context_t</code> (<code>src/udm/context.h</code>):</p>
+<ul>
+<li><code>active_suci_hash</code> — SUCIs currently within their 60s &quot;active&quot; window (reusing the UE-side T3519 timer duration from TS 24.501 as the server-side freshness window).</li>
+<li><code>expired_suci_bloom</code> — Bloom filter of SUCIs that have expired (<code>bloom_init2(..., 1000000, 0.001)</code>: sized for 10^6 entries, 0.1% FP rate).</li>
+<li><code>bloom_mutex</code> — guards libbloom, which isn't thread-safe by default.</li>
+</ul>
+<p>Flow, in <code>udm_nudm_ueau_handle_get()</code> (<code>src/udm/nudm-handler.c</code>), run on every <code>Nudm_UEAuthentication_Get</code> call the AUSF makes to the UDM:</p>
+<ol>
+<li><code>bloom_check()</code> the incoming SUCI against <code>expired_suci_bloom</code>.
+<ul>
+<li>Hit → reject with <code>403 Forbidden</code> / <code>SUCI_REPLAY_DETECTED</code>, with no further check. The AUSF forwards this upstream via its existing generic SBI-client error path, so no AUSF changes are needed. (What the UE finally receives is a generic 5GMM cause, not a replay-specific one — see the Fig. 5.2 finding further down.)</li>
+<li>Miss → continue.</li>
+</ul>
+</li>
+<li>Look up <code>active_suci_hash</code>. If the SUCI is already active (a retransmit within its own window), don't re-add it. Otherwise create an <code>active_suci_t</code>, add it to <code>active_suci_hash</code>, and start a 60s <code>ogs_timer_t</code>.</li>
+<li>When that timer fires (<code>udm_timer_suci_expire()</code>): remove from <code>active_suci_hash</code> and add to <code>expired_suci_bloom</code>.</li>
+</ol>
+<p>Because step 1 has no exact-match cross-check, a Bloom false positive rejects a legitimate UE outright. That is the submitted design's actual behaviour and the thesis names it as a known shortcoming (§5.5.4, §5.5.5); it is not an oversight in this patch.</p>
+<h2>Defects fixed vs. <code>c620bbe8f</code></h2>
+<ol>
+<li><strong>Did not compile.</strong> <code>udm_timer_suci_expire()</code> referenced <code>udm_ctx-&gt;expired_suci_hash</code>, a field the same commit deleted from <code>udm_context_t</code> — it removed 3 of the 4 call sites and missed this one. The reference is removed here, consistent with this design having no exact-match set.</li>
+<li><strong>Uninitialized-pointer active-SUCI lookup.</strong> The lookup read <code>entry-&gt;suci</code> to look <em>itself</em> up — <code>entry</code> was the variable being declared and assigned by that very call, so an unassigned pointer was dereferenced on <strong>every</strong> call, not only on retransmits. Fixed to look up by <code>udm_ue-&gt;suci</code>.</li>
+<li><strong>Mutex deadlock.</strong> The unlock was nested inside the &quot;new SUCI&quot; branch, so the &quot;SUCI already active&quot; path returned still holding <code>bloom_mutex</code> and the next request blocked forever. It now runs on every path out of the block.</li>
+<li><strong>Wrong hash key length.</strong> <code>ogs_hash_set(active_suci_hash, entry-&gt;suci, sizeof(*entry), entry)</code> used the struct size as the key length while the matching <code>ogs_hash_get</code>/<code>ogs_hash_remove</code> calls used <code>strlen(entry-&gt;suci)</code>, so entries could never be found or removed again. Fixed to use the string length throughout.</li>
+</ol>
+<p>Fixes 2 and 4 together are what make the thesis's Algorithm 5.1 dedup actually function; fix 3 is what keeps the UDM alive past the first retransmit.</p>
+<h2>Testing it without the radio</h2>
+<p><code>tests/test-suci-replay.sh</code> exercises the mitigation end to end with no SDR, no SIM and no provisioned subscriber. It works because the mitigation runs inside <code>udm_nudm_ueau_handle_get()</code> before any subscriber lookup, so a synthetic SUCI posted straight at the UDM's SBI endpoint takes exactly the code path a real one would:</p>
+<pre><code>POST http://&lt;udm&gt;:7777/nudm-ueau/v1/&lt;suci&gt;/security-information/generate-auth-data
+{&quot;servingNetworkName&quot;:&quot;5G:mnc0&lt;MNC&gt;.mcc&lt;MCC&gt;.3gppnetwork.org&quot;,&quot;ausfInstanceId&quot;:&quot;&lt;uuid&gt;&quot;}
+</code></pre>
+<p>over h2c (<code>curl --http2-prior-knowledge</code>). An unknown SUCI returns <code>404</code> from the <em>authentication</em> logic further down; that is expected and irrelevant — what the test checks is whether the mitigation rejected it first, and what the UDM logged.</p>
+<p>It does <em>not</em> run before SIDF de-concealment: <code>udm_ue_add()</code> has already derived the SUPI at <code>context.c:222</code>, called from <code>udm-sm.c:181</code>, by the time the handler is reached. The null-scheme SUCIs used here still work because that scheme's de-concealment is a string copy, and a SUCI that fails to de-conceal gets no context at all — <code>udm_ue_add()</code> frees what it allocated and returns NULL, so it never reaches the check. Which fields the parser does and does not read matters for the key the mitigation uses; see the L0/L1 notes.</p>
+<p>Start the core (<code>docker compose -f sa-deploy.yaml up -d</code>) and run it. It covers: a fresh SUCI is not rejected and starts exactly one T3519 timer; a re-send inside the window returns promptly (the deadlock at fork HEAD would hang here) and starts no second timer; the SUCI moves into the Bloom filter at expiry; replaying it then yields <code>403 SUCI_REPLAY_DETECTED</code>; and an unrelated fresh SUCI still passes. Took ~75s and passed 7/7 on 2026-12-08.</p>
+<p>Two traps worth knowing if you extend it: the UDM logs in local time, so <code>docker logs --since</code> with a UTC timestamp silently widens the window by the UTC offset (count whole-log occurrences before and after instead); and a SUCI embedded in a <code>grep</code> pattern sits inside <code>[...]</code>, which without <code>-F</code> is read as a character class with an invalid <code>70-0000</code> range.</p>
+<p>What this does <em>not</em> cover is the NAS path — whether a real handset attaches, and what 5GMM cause it actually shows on rejection (per the Fig. 5.2 finding, a generic one). That still needs the radio.</p>
+<h2>Flooding / DoS profile of this build</h2>
+<p>In principle:</p>
+<ul>
+<li><strong>Bloom-filter poisoning works against this build in principle.</strong> The filter is fixed-size and there is no disambiguation step, so flooding it past its 10^6-entry sizing drives the false-positive rate up and starts rejecting legitimate, never-before-seen SUCIs outright — the §5.5.5 &quot;UE blacklisting&quot; outcome, reachable deliberately. The earlier <code>expired_suci_hash</code>-based variant blocked this; the submitted design does not.</li>
+<li><strong>No unbounded-memory crash vector</strong>, unlike that earlier variant: with no exact-match set there is nothing that grows without bound.</li>
+<li><strong>Per-SUCI timer allocation remains</strong> — the DoS the thesis names in §5.5.3. Every junk SUCI gets an <code>active_suci_t</code> and a real <code>ogs_timer_t</code> before any cryptographic validation.</li>
+<li>Restarting the core clears the filter, since persistence is omitted.</li>
+</ul>
+<p>In practice, verified on the testbed (<code>tests/demo-flooding-dos.sh</code>), the picture is different and sharper:</p>
+<ul>
+<li><strong>The Bloom-poisoning attack is not reachable on this build.</strong> Three limiters, all confirmed by experiment — but only one of them is architectural, see &quot;How much of this is lab config&quot; below: (1) libbloom's <code>bloom_init2</code> refuses <code>entries &lt; 1000</code> (<code>lib/libbloom/bloom.c:98</code>), and the real filter is sized 10^6; (2) a SUCI enters the filter only after its 60s T3519 timer, and timers come from a pool of <code>max.ue*16 = 16384</code>, capping filter growth at ~273 entries/s; and (3) — the binding one — every distinct SUCI first needs a <code>udm_ue_t</code> from a pool of <code>max.ue</code> (default 1024), and those contexts are never freed for these never-completed auth flows, so the pool wedges at 1024 long before the filter could be saturated. Driving even a minimum-size (1000) filter to a high false-positive rate would need many thousands of entries across many slow &quot;generations&quot;, and the real 10^6 filter is hopeless.</li>
+<li><strong>The flooding DoS that <em>is</em> practical</strong> is <code>udm_ue</code> pool exhaustion: ~1024 distinct junk SUCIs (sent in ~3 s) create <code>max.ue</code> contexts that are never reclaimed, after which <em>every</em> new registration — legitimate included — is rejected at <code>udm_ue_add</code> (&quot;No memory pool&quot;, <code>src/udm/context.c:176</code>) with a 404, until the UDM is restarted. It does not self-recover. This directly answers &quot;can flooding get a legitimate request rejected&quot;: yes, this way, trivially.
+<ul>
+<li><em>Why they are never reclaimed (verified):</em> a <code>udm_ue_t</code> is created on the first SBI request for a SUCI (<code>udm-sm.c:181</code>) and removed only on successful deregistration or a state-machine exception (<code>udm-sm.c:236/478</code>). The UEAU GET for an unknown subscriber takes neither path: <code>nudr-handler.c:85</code> logs the UDR 404, sends it on, and returns without removing the context. There is no idle/guard timer — <code>udm_ue_s</code> has no timer field and the UDM has no reaper — so a context for an auth flow that never completes lives until the process restarts. The multi-message 5G-AKA flow is <em>why</em> the context legitimately outlives the GET (the AUSF returns with a confirmation, then UECM registration); the gap is the absence of a timeout that reaps flows that stall. All of this is stock v2.7.2; later versions may differ.</li>
+</ul>
+</li>
+<li><strong>Attribution:</strong> that pool-exhaustion DoS is <em>stock</em> Open5GS behaviour — the mitigation does not change <code>udm_ue</code> allocation or lifetime — so it is neither introduced nor worsened by this patch. It is, however, what actually bites first, and it is why the mitigation's <em>own</em> new DoS vectors (Bloom saturation here; unbounded hash growth in the old variant) can't be reached in practice: the stock pool gives out before you can push enough SUCIs through. A bound on <code>active_suci_hash</code> would not help this; raising or lifecycling <code>max.ue</code>, or rate-limiting pre-auth SUCIs, is the relevant lever, and is out of scope for reproducing the thesis.</li>
+</ul>
+<p><code>tests/demo-flooding-dos.sh</code> demonstrates the practical case end to end over SBI (no radio) and leaves the UDM wedged; its header documents why the Bloom-poisoning variant is impractical. Recover with <code>docker compose -f sa-deploy.yaml up -d --no-deps --force-recreate udm</code>.</p>
+<h3>How much of this is lab config, and what changes at operator scale</h3>
+<p>Everything above is measured at <code>max.ue = 1024</code>, which is this testbed's <code>.env</code> value (<code>MAX_NUM_UE=1024</code>) and also the Open5GS default (<code>MAX_NUM_OF_UE</code>, <code>lib/app/ogs-config.c:112</code>). Two of the three limiters are derived from it and scale with it — checked in the source, not assumed:</p>
+<ul>
+<li><code>pool.timer = max.ue * POOL_NUM_PER_UE</code> with <code>POOL_NUM_PER_UE = 16</code> (<code>lib/app/ogs-config.c:71-72</code>; <code>pool.message</code> and <code>pool.event</code> likewise), and <code>udm_timer_suci_expire()</code> does <code>ogs_timer_delete(entry-&gt;timer)</code>, so the slot is returned on expiry. Limiter (2) is therefore a <em>rate</em> cap of <code>max.ue*16 / 60s</code> = <code>max.ue / 3.75</code> per second — ~273/s at 1024, but ~26,700/s at <code>max.ue = 100000</code>. It vanishes with scale.</li>
+<li><code>ogs_pool_init(&amp;udm_ue_pool, ogs_global_conf()-&gt;max.ue)</code> (<code>src/udm/context.c:46</code>), so limiter (3) is exactly <code>max.ue</code>.</li>
+<li>Limiter (1) was never a limiter at all: libbloom's <code>entries &lt; 1000</code> floor only prevents <em>constructing</em> a tiny filter. The deployed filter is 10^6.</li>
+</ul>
+<p>What scaling does <em>not</em> do is remove the failure; it changes which one is hit:</p>
+<ul>
+<li>For any <code>max.ue</code> below ~10^6 the pool still wedges before the filter degrades, because junk SUCIs leak a <code>udm_ue_t</code> permanently and therefore bound the distinct SUCIs one UDM process can ever see. So &quot;Bloom poisoning is unreachable&quot; survives scaling, but for a different reason than &quot;1024 is small&quot; — and the outcome reached instead (total registration outage) is the worse of the two.</li>
+<li>The pool-exhaustion DoS stays practical at every plausible <code>max.ue</code>: its cost is linear in <code>max.ue</code> and the traffic is free (no SIM, no key material, no crypto). At the ~340 SUCI/s measured over SBI here, <code>max.ue = 100000</code> falls in ~5 minutes. Raising <code>max.ue</code> prices the attack linearly while enlarging the blast radius; it is not a fix.</li>
+<li>At <code>max.ue</code> &gt;= ~10^6 — plausible for a large operator UDM — both exits are open at once.</li>
+<li>Caveats this testbed cannot show: a real core runs several UDM instances, each with its own in-process filter, which splits poisoning across instances but also breaks the <em>mitigation</em> itself (a replay routed to a different UDM than the original meets an empty filter and goes undetected); and restart — the only recovery from either failure — wipes the filter, so the documented remedy silently removes replay protection for a window. Radio-side request rates are well below the SBI rates above, so those timings are upper bounds on attacker speed; pool exhaustion at the default 1024 is still reachable from a single modified UE in under a minute of NAS requests.</li>
+</ul>
+<h3>The filter saturates without an attacker at all</h3>
+<p>Independent of flooding, and arguably the more serious finding: the filter has fixed capacity and <strong>no eviction, ever</strong>, so its false-positive rate is a function of process uptime. <code>bloom_init2(&amp;self.expired_suci_bloom, 1000000, 0.001)</code> (<code>src/udm/context.c:80</code>) yields 14.378 Mbit and k=10. Legitimate UEs <em>do</em> free their <code>udm_ue</code> contexts on deregistration, so legitimate SUCI churn is not bounded by <code>max.ue</code> — only by how long <code>udmd</code> has been running. With <code>p = (1 - e^(-kn/m))^k</code>, and using the thesis's own §5.3.1 traffic assumption (100,000 subscribers renewing every 60s → 1,667 SUCI/s):</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>entries</th>
+<th>observed FP rate</th>
+<th>reached after</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1.0 M</td>
+<td>0.10 % (nominal)</td>
+<td>~10 min</td>
+</tr>
+<tr>
+<td>1.5 M</td>
+<td>1.3 %</td>
+<td>~15 min</td>
+</tr>
+<tr>
+<td>2.0 M</td>
+<td>5.7 %</td>
+<td>~20 min</td>
+</tr>
+<tr>
+<td>3.0 M</td>
+<td>26.6 %</td>
+<td>~30 min</td>
+</tr>
+<tr>
+<td>5.0 M</td>
+<td>73.1 %</td>
+<td>~50 min</td>
+</tr>
+<tr>
+<td>10 M</td>
+<td>99.1 %</td>
+<td>~100 min</td>
+</tr>
+</tbody>
+</table></div>
+<p>Even on a far more conservative 1 M SUCIs/day, nominal capacity is gone within a day and double-digit false-rejection rates arrive within a week of uptime. So §5.5.4/§5.5.5's false positives and &quot;UE blacklisting&quot; are not an attacker-induced edge case in a practical deployment — they are on a timer, and an attacker's only contribution is to pull it forward. The one thing preventing that is the <code>udm_ue</code> leak, which prevents it by taking the UDM down instead. <strong>Both exits are availability failures</strong>, and the filter's sizing is the unresolved problem underneath, independent of flooding.</p>
+<p>Net, on &quot;can SUCI flooding be disregarded&quot;: no. The narrow claim that holds is that <em>Bloom poisoning specifically</em> is unreachable because something cheaper breaks first. Pool exhaustion is practical at any <code>max.ue</code>, and the false-rejection failure needs no flooding at all.</p>
+<p>The first two layers of a fix for this — reclaiming abandoned UE contexts (L0) and recording a SUCI only once an authentication vector has been released for it (L1) — are implemented in <code>bloom-robustness-L0-L1.patch</code>, off by default behind a build arg so this baseline stays reproducible. See <a href="flooding-robustness-l0-l1.html"><code>bloom-robustness-NOTES.md</code></a>.</p>
+<h2>Verified directly against commit diffs (not just the thesis text)</h2>
+<p>Pulled full file content and diffs at each commit to confirm precisely, since these claims matter for what &quot;matching the submitted state&quot; means:</p>
+<ul>
+<li><strong><code>11dfaa4e6</code></strong> (2025-02-10, &quot;Added hash set for countering false positives in bloom filter&quot;) — confirmed as the thesis author's commit, diff matches the subject exactly (adds <code>expired_suci_hash</code> + the disambiguation check). At this same commit, the active-SUCI dedup check <strong>does not exist at all</strong> — every call unconditionally <code>ogs_calloc()</code>s a new <code>active_suci_t</code>, <code>ogs_strdup()</code>s the SUCI, and starts a new timer, confirmed by reading the full function body at this SHA (not just diff context).</li>
+<li><strong><code>c620bbe8f</code></strong> (2025-04-06, HEAD, &quot;Added functionality for saving/loading up bloom filter&quot;, 5 days before the 2025-04-11 submission) — this commit's diff does two things at once, both material:
+<ol>
+<li><strong>Removes</strong> the <code>11dfaa4e6</code> false-positive disambiguation entirely, reverting to an unconditional reject on any Bloom-filter hit (<code>expired_suci_hash</code>/the FP check are deleted from <code>udm_nudm_ueau_handle_get()</code>). So the FP-countering hash set lived in the repo for ~2 months and was deliberately reverted before submission — the HEAD code has none of it, consistent with the thesis's own Algorithm 5.1/Fig 5.3 (no disambiguation) and its §5.5.4/§5.5.5 shortcomings sections (false positives described as a live, unaddressed problem).</li>
+<li><strong>Adds</strong> the active-SUCI dedup lookup for the first time — with the bug already noted: <code>active_suci_t *entry = (active_suci_t *)ogs_hash_get(udm_ctx-&gt;active_suci_hash, entry-&gt;suci, strlen(entry-&gt;suci));</code> reads <code>entry-&gt;suci</code> through <code>entry</code> <em>before <code>entry</code> is assigned anything</em>. This is UB on every single call (not just retransmits) since <code>entry</code> is uninitialized at the point its field is read — almost certainly a crash on the first registration request, not a subtle edge case. The same diff also shows the mutex unlock moved inside the <code>if(!entry)</code> block, confirming the deadlock on the &quot;SUCI already active&quot; path precisely.</li>
+</ol>
+</li>
+</ul>
+<p><strong>Full accounting of what <code>c620bbe8f</code> removes</strong> (verified against the complete diff, confirmed via <code>git show --stat</code> to touch only <code>context.c</code>, <code>context.h</code>, <code>nudm-handler.c</code> — nothing else, no <code>meson.build</code>/libbloom vendor changes): the only real removal is <code>expired_suci_hash</code>, deleted from 3 of its 4 call sites — the struct field (<code>context.h</code>), its <code>ogs_hash_make()</code> in <code>udm_context_init()</code>, and its <code>ogs_hash_destroy()</code> in <code>udm_context_final()</code>, plus the disambiguation check in <code>udm_nudm_ueau_handle_get()</code>. The 4th call site, <code>udm_timer_suci_expire()</code> (<code>nudm-handler.c:863</code>, <code>ogs_hash_set(udm_ctx-&gt;expired_suci_hash, entry-&gt;suci, strlen(entry-&gt;suci), NULL);</code>), is untouched by this commit's diff (that function isn't part of the diff at all) and is therefore the exact, sole reason the commit fails to compile — confirmed <code>bloom_save</code>/<code>bloom_load</code> already exist in the vendored libbloom from an earlier commit, so persistence itself isn't the missing piece; it's specifically this one inconsistently-removed reference. Separately (not a feature removal, but the direct mechanical cause of the deadlock): the unconditional <code>ogs_thread_mutex_unlock()</code> that ran at the end of the SUCI-registration block at <code>11dfaa4e6</code> is, in this same diff, nested inside the new <code>if(!entry)</code> block, so it only runs on the &quot;new SUCI&quot; path and never on the &quot;already active&quot; path.</p>
+<p>Net: Algorithm 5.1's dedup-on-retransmit logic is <strong>absent</strong> at <code>11dfaa4e6</code> and <strong>broken on every call</strong> at HEAD — never in a working state in the thesis author's own repo at either point we could plausibly call &quot;the thesis state.&quot; What this patch ships (dedup looked up by <code>udm_ue-&gt;suci</code>) is our own fix of a feature he described correctly in pseudocode and attempted once, badly — not his working code. Similarly, this patch's working false-positive disambiguation is a feature the thesis author himself built, then removed again before submission — not present in the thesis or in the code at submission time. <strong>Open question, not yet resolved:</strong> whether to keep the patch as-is (an intentional improvement beyond the thesis) or strip the FP-hash-set to match the unconditional-reject behavior that was actually submitted, while keeping only a fixed version of the dedup logic.</p>
+<h3>Mechanism of the unbounded-growth DoS, precisely</h3>
+<p>Checked <code>lib/core/ogs-hash.c</code> and the UDM's process model directly rather than asserting this qualitatively:</p>
+<ul>
+<li><code>ogs_hash_t</code> auto-resizes (<code>ogs_hash_set_debug()</code>, <code>lib/core/ogs-hash.c:347</code>: <code>if (ht-&gt;count &gt; ht-&gt;max) expand_array(ht);</code>), doubling its bucket array on growth, so lookups stay ~O(1) regardless of size. <strong>It is not a lookup-slowdown problem.</strong></li>
+<li>It's unbounded heap growth instead: every flooded SUCI, once past its 60s window, gets a permanent <code>ogs_strdup()</code> copy in <code>expired_suci_hash</code>, no eviction, ever. Two failure modes follow: (a) the Linux OOM killer eventually kills the <code>udmd</code> process once it has the largest RSS on the host; (b) more directly, <code>expand_array()</code>'s <code>alloc_array()</code> does <code>ogs_calloc()</code> then <code>ogs_assert(ptr)</code> (<code>lib/core/ogs-hash.c:62-67</code>), and <code>ogs_assert()</code> (<code>lib/core/ogs-log.h:112</code>) calls <code>ogs_abort()</code> on failure — a single failed allocation for the growing bucket array, once system memory is tight, <strong>aborts the entire UDM process</strong>, not just that one request.</li>
+<li>This takes down the whole network, not just the attacker's own traffic, because UDM runs as one process with a single worker thread (<code>udm_main</code>, <code>src/udm/init.c:50</code>) serially processing every subscriber's <code>Nudm_UEAuthentication_Get</code> call through this same shared hash table — no redundant UDM instance in this testbed. The allocation that finally fails could just as easily be triggered while processing an unrelated legitimate subscriber's registration.</li>
+<li>This specific mechanism is driven by <code>expired_suci_hash</code>, which only exists in this patch's bug-fixed version — not in the thesis or in the code actually submitted (HEAD). HEAD's analogous issue would instead come from <code>active_suci_hash</code>'s unconditional entry-per-call bug (every retransmit leaks a fresh entry), bounded by flood-rate × 60s rather than growing forever — a real but smaller-scale version of the same class of problem.</li>
+</ul>
+<h3>Bloom-filter-flooding also works — but only against the HEAD/thesis design, not this patch</h3>
+<p><strong>Background, superseded.</strong> This section describes the earlier <code>expired_suci_hash</code>-based variant; as of the 2026-12-08 rebase onto <code>c620bbe8f</code> this patch has no exact-match set, so its &quot;blocked against this patch&quot; bullet no longer applies to what is built here, and the FP numbers above are the current ones.</p>
+<p>Closing the loop on the original flooding question: deliberately flooding <code>expired_suci_bloom</code> past its designed capacity (<code>bloom_init2(..., 1000000, 0.001)</code>, a fixed ~14.4M-bit array that never resizes) drives its <em>observed</em> false-positive rate far above the nominal 0.1% as more distinct junk SUCIs are inserted — eventually making <code>bloom_check()</code> return &quot;possibly present&quot; for nearly any input, including brand-new legitimate SUCIs.</p>
+<ul>
+<li><strong>Against this patch (with the <code>expired_suci_hash</code> fix):</strong> blocked, as already established — a false positive against a never-before-seen SUCI is caught by the exact-set check and let through.</li>
+<li><strong>Against HEAD / the thesis's documented design (no disambiguation at all):</strong> this is exactly the &quot;poison the filter to force rejections&quot; attack originally asked about, and it <strong>works</strong> — a Bloom hit there is an unconditional reject (Algorithm 5.1, Fig 5.3: &quot;Discard Registration Request&quot;), so once the filter is saturated, real subscribers' brand-new SUCIs get silently, permanently discarded. This is a deliberately-forced version of the exact scenario §5.5.5 &quot;UE Blacklisting Network&quot; describes as a consequence of the Bloom filter's baseline FP rate — except attacker-triggered rather than incidental.</li>
+<li>Distinct from the <code>expired_suci_hash</code> DoS: the bit array never grows, so this doesn't crash the process or exhaust memory — it's a quiet, sustained false-rejection attack against availability, not a crash. Same cheap precondition as the rest of this analysis (junk SUCI-shaped strings via a cooperating gNB, no valid key material needed, just enough of them — well over 1,000,000 distinct ones — to saturate the filter).</li>
+<li>The thesis's own proposed future fixes don't really close this against a <em>deliberate</em> attacker either: §5.6.1 Dynamic Bloom Filters grows memory as more SBFs are added (same unbounded-growth shape as the hash set, just slower per entry), and §5.6.2 Stable Bloom Filters bounds memory by evicting older entries probabilistically — a sustained flood would just evict real state faster, not be prevented.</li>
+</ul>
+<h3>TR 33.846 proposal #2.2 (storing SUCI + timestamp) has the resource-exhaustion flavor, not the false-rejection flavor</h3>
+<p>#2.2 (thesis §5.1.4) is exact storage keyed by the SUCI itself, not a probabilistic structure — no hash collisions, so flooding it with distinct junk SUCIs can't make a brand-new legitimate SUCI falsely collide with an existing record. The Bloom-poisoning/false-rejection attack is specific to the probabilistic design the thesis author introduced in §5.3.2; it doesn't apply to #2.2 as 3GPP describes it.</p>
+<p>But #2.2 has the <em>other</em> flooding issue, worse: for it to function as a replay detector (not just a within-window dedup), a record must be kept indefinitely — deleting it after T3519 would let a post-window replay through undetected, the exact attack being defended against. So #2.2 requires storing every SUCI ever seen, forever, with zero compression. The thesis's own §5.3.1 numbers make this concrete even for pure <em>legitimate</em> baseline traffic, no attacker involved: 100,000 subscribers with T3519-triggered renewal every 60s → 144,000,000 records/day → 8.352 GB/day — which is exactly why §5.2.2 lists &quot;Limited Storage Space&quot; as a drawback of #2.2, and why the thesis author added a Bloom filter in §5.3.2 specifically to cut that storage cost. Against a deliberate attacker (unbounded, cost-free distinct junk SUCIs, no real-subscriber-count bound), #2.2 has no Bloom filter or any other front layer to absorb that — it's the worst-case, unmitigated form of the same unbounded-growth DoS already traced through <code>expired_suci_hash</code>/<code>ogs_hash</code>'s <code>expand_array()</code> → <code>ogs_assert()</code> → <code>ogs_abort()</code> path. In fact <code>expired_suci_hash</code> <em>is</em>, functionally, a direct implementation of #2.2's core idea (store every expired SUCI, forever, exact match) with a Bloom filter bolted on as a cheap pre-filter — that front layer helps average-case throughput but does nothing to bound the underlying unbounded growth, so the same crash mechanism applies to both.</p>
+<p>Net: every variant examined — 3GPP's own #2.2, HEAD's Bloom-only design, and this patch's Bloom+hash-set design — has some flooding-driven failure mode, because none of them bounds what an attacker can make the network remember. They differ only in which failure mode results: storage/OOM exhaustion (#2.2, <code>expired_suci_hash</code>) vs. false rejection of real subscribers (HEAD, plain Bloom filter).</p>
+<h3>What the persistence would mean in practice, if the compile error were fixed</h3>
+<ul>
+<li><strong>Where the file lands:</strong> <code>filename</code> is the relative path <code>&quot;filter.bloom&quot;</code>. <code>WORKDIR</code> is <code>/open5gs</code>, but <code>base/open5gs_init.sh</code> does <code>cd install/bin &amp;&amp; ./open5gs-udmd</code>, so it would be written to <code>/open5gs/install/bin/filter.bloom</code> — not on any mounted volume (udm mounts only <code>./udm:/mnt/udm</code> and the log dir), i.e. the container's ephemeral writable layer. It survives <code>docker restart udm</code>, but <strong>not</strong> <code>docker compose down</code> or a recreating <code>up -d</code>, which is the documented teardown here. Making it genuinely persist needs a volume <em>and</em> a changed path (can't mount over <code>/open5gs/install/bin</code> without shadowing the binaries), e.g. <code>/mnt/udm/filter.bloom</code>.</li>
+<li><strong>Only on clean shutdown:</strong> <code>bloom_save()</code> runs in <code>udm_context_final()</code>. SIGTERM works; SIGKILL, OOM-kill, or <code>ogs_abort()</code> save nothing — exactly the DoS scenarios above.</li>
+<li><strong>Incompatible with this patch's <code>expired_suci_hash</code> fix.</strong> Only the Bloom filter is persisted. After a restart, the filter would be full while the exact set is empty, so every Bloom hit fails the cross-check, is logged as a false positive, and is let through — the mitigation silently stops rejecting replays, which is worse than having no persistence because it looks like it works. <strong>Do not port the persistence commit into this patch without also persisting the exact set</strong> (which is itself the 8.3 GB/day storage problem from §5.3.1 that the Bloom filter existed to avoid). Plausible inference, not established: this incompatibility may be <em>why</em> <code>c620bbe8f</code> removed the FP hash set and added persistence in the same commit — the commit message says nothing either way.</li>
+<li><strong>Poisoning becomes durable:</strong> a saturated filter would no longer clear on restart; the file would have to be deleted.</li>
+<li><strong>Test reproducibility:</strong> SUCIs from prior runs stay blacklisted, so replay demos need the file deleted between runs. A null-scheme (constant) SUCI UE would go from locked-out-until-restart to permanently locked out.</li>
+<li>Minor: <code>bloom_save()</code> opens with <code>O_WRONLY | O_CREAT</code> and no <code>O_TRUNC</code>. Benign while the filter geometry is fixed (identical file length every time), but stale trailing bytes would remain if the <code>bloom_init2</code> parameters ever shrank.</li>
+</ul>
+<h3>Possible follow-up (not implemented)</h3>
+<p>Cap <code>active_suci_hash</code> / <code>expired_suci_hash</code> size (e.g. reject or evict once either exceeds some multiple of <code>max.ue</code>), mirroring the bound Open5GS already applies to <code>udm_ue_pool</code>. Not done here — this file documents the limitation as found, scoped to replicating-then-fixing the thesis author's design rather than extending it.</p>
+<h2>Correction: what's actually in the thesis vs. in the code</h2>
+<p>Checked against the thesis PDF directly (§5.4 &quot;Our Approach&quot;, Fig. 5.2, Fig. 5.3, Algorithm 5.1/5.2, §5.5 &quot;Identified Shortcomings&quot;, §5.6 &quot;Future Improvements&quot;):</p>
+<ul>
+<li><strong><code>expired_suci_hash</code> is not in the thesis at all.</strong> The documented design (text, both diagrams, and the pseudocode) has only the Bloom filter and <code>active_suci_hash</code>. The documented algorithm is unconditional: a Bloom filter hit is an immediate reject, with no exact-set disambiguation step. <code>expired_suci_hash</code> exists only in the git history (commit <code>11dfaa4e6</code>, &quot;Added hash set for countering false positives in bloom filter&quot;) as a later, code-only addition the written thesis was never updated to describe.</li>
+<li><strong>Because of that, false positives are a live, explicitly acknowledged problem in the thesis's own design</strong> — not something this patch's fix makes moot. §5.5.4/§5.5.5 state that any Bloom-filter false positive (an inherent, nonzero-rate property of Bloom filters, not something an attacker needs to induce) wrongly rejects a legitimate registration, and repeated rejections can make the UE give up on (&quot;blacklist&quot;) the network. §5.6.3 proposes a future client-side fix (UE regenerates a fresh SUCI and retries after a delay timer if unanswered) — not implemented. My earlier &quot;Bloom-filter-poisoning doesn't work&quot; conclusion is only true of the <em>bug-fixed code</em> in this patch (where <code>expired_suci_hash</code> genuinely disambiguates); it does not apply to the design as the thesis itself documents it, which has no such check.</li>
+<li><strong>The &quot;5GMM cause = SUCI Replay&quot; shown in Fig 5.2 never reaches the UE.</strong> There is no such value in the 5GMM cause enum (<code>lib/nas/5gs/types.h</code>, TS 24.501's fixed enumeration). The UDM mitigation returns HTTP <code>403 Forbidden</code> with <code>ProblemDetails.cause = &quot;SUCI_REPLAY_DETECTED&quot;</code>, but the AMF's handler for a failed <code>Nausf_UEAuthentication</code> call (<code>src/amf/gmm-sm.c:1882</code>, <code>nas_5gs_send_gmm_reject_from_sbi</code>) only inspects the raw HTTP status code, never the body's <code>cause</code> field. Its status→cause mapping (<code>gmm_cause_from_sbi()</code>, <code>src/amf/nas-path.c:941</code>) special-cases only 404/504/400/500; <code>403</code> falls to the <code>default</code> case, <code>OGS_5GMM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED</code> (111) — a generic catch-all, not a distinct replay-detected cause. Confirmed via <code>git log</code> that no commit in the thesis author's <code>open5gs</code> fork touches the AMF at all besides the unrelated NIA0-integrity-check removal (<code>8e4d0e1d8</code>). So the end-to-end behavior Fig 5.2 depicts was never actually implemented; the real UE sees a generic protocol-error reject, indistinguishable from any other unhandled SBI failure.</li>
+<li><strong>The unbounded-resource DoS is also already identified in the thesis</strong>, not a novel finding here: §5.5.3 &quot;Denial of Service Attacks&quot; names exactly this — an attacker flooding distinct junk SUCIs forces a <code>T3519</code> timer per request, claiming unbounded system resources. §5.6.4 proposes a future fix (only start the timer after successful authentication) — also not implemented, and noted there to conflict with §5.5.2's request-retention concern. What this patch's analysis adds beyond the thesis is specifically about <code>expired_suci_hash</code>'s <em>permanent, unbounded</em> growth (no eviction, ever) — that structure doesn't appear in the thesis at all, so its DoS implications aren't discussed there either.</li>
+</ul>
+<nav class="bottom"><span></span><a href="./">All notes</a><a href="flooding-robustness-l0-l1.html">Next →</a></nav>
+</main>
+</body>
+</html>
